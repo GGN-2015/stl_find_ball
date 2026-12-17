@@ -13,9 +13,14 @@ dependencies = [
     "scipy",
     "trimesh",
     "tqdm",
-    "vtk",
     "live_chrono"
 ]
+
+[project.optional-dependencies]
+visualization = ["vtk"]
+
+[project.scripts]
+stl-find-ball = "stl_find_ball.cli:main"
 
 
 [build-system]

@@ -1,11 +1,17 @@
+import math
+import os
+
 import numpy as np
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import KDTree
 import trimesh
-from tqdm import tqdm
-import vtk
-import os
-from live_chrono import LiveChrono
-import math
+try:
+    from tqdm import tqdm
+except ImportError:  # pragma: no cover - tqdm is only used for progress display
+    def tqdm(iterable, **_kwargs):
+        return iterable
+
 
 # -------------------
 # Upgrade: Curvature Radius + Normal → Direct Sphere Center Calculation
@@ -75,6 +81,264 @@ def load_stl_points(stl_path):
     pts = np.unique(mesh.vertices, axis=0).astype(np.float32) # type:ignore
     return mesh, pts
 
+
+def _indexed_stl(stl_path):
+    """Weld identical STL corners without retaining a float64 triangle soup."""
+    with open(stl_path, "rb") as stream:
+        data = trimesh.exchange.stl.load_stl(stream)
+    if "vertices" not in data:
+        # Multi-solid ASCII files can contain several named geometries.
+        mesh = trimesh.load_mesh(stl_path, process=True)
+        return np.asarray(mesh.vertices, np.float32), np.asarray(mesh.faces, np.int32)
+    corners = np.require(data["vertices"], dtype=np.float32, requirements=["C", "W"])
+    del data
+    if not np.isfinite(corners).all():
+        raise ValueError(f"Non-finite coordinates in {stl_path}")
+    # Compare all three float32 values at once, with identical bits for +/-0.
+    corners[corners == 0] = 0
+    keys = corners.view(np.dtype((np.void, 3 * corners.itemsize))).ravel()
+    unique, inverse = np.unique(keys, return_inverse=True)
+    return unique.view(np.float32).reshape(-1, 3), inverse.reshape(-1, 3).astype(np.int32)
+
+
+def _reversed_components(points, normals, labels, closed):
+    """Infer winding per component from unnormalized area-weighted normals."""
+    # On a closed surface the signed volume is independent of the origin.
+    flux = np.einsum("ij,ij->i", points, normals)
+    reverse = np.bincount(labels, weights=flux, minlength=len(closed)) < 0
+    if closed.all():
+        return reverse
+
+    # On a cut scan the origin matters. Measure inward vs outward contributions
+    # relative to each open component's own area-weighted centroid.
+    mask = ~closed[labels]
+    ids, p, n = labels[mask], points[mask], normals[mask]
+
+    def totals(values):
+        return np.bincount(ids, weights=values, minlength=len(closed))
+
+    weights = np.linalg.norm(n, axis=1)
+    area = totals(weights)
+    centroid = np.column_stack(
+        [totals(weights * p[:, axis]) / np.maximum(area, 1e-12) for axis in range(3)]
+    )
+    radial = np.einsum("ij,ij->i", p - centroid[ids], n)
+    radial_sum = totals(radial)
+    radial_absolute_sum = totals(np.abs(radial))
+    normal_sum = np.column_stack([totals(n[:, axis]) for axis in range(3)])
+    net_area = np.linalg.norm(normal_sum, axis=1)
+
+    # A single sheet has a large net normal. Leave such sheets and components
+    # with mixed evidence alone, even if they bend slightly inward.
+    wraps = net_area < 0.75 * area
+    inward = radial_sum < -0.25 * radial_absolute_sum
+    reverse[~closed] = (wraps & inward)[~closed]
+    return reverse
+
+
+def _load_mesh_data(stl_path):
+    """Compute area-weighted normals and orient each mesh component independently."""
+    if not os.path.isfile(stl_path):
+        raise FileNotFoundError(stl_path)
+    points, faces = _indexed_stl(stl_path)
+    if not len(points):
+        raise ValueError(f"No triangular mesh data found in {stl_path}")
+
+    # Each directed edge on a consistently wound closed component has a
+    # reverse edge. Sparse adjacency avoids building a full face adjacency map.
+    edges = csr_matrix(
+        (np.ones(faces.size, dtype=np.int8), (faces.ravel(), faces[:, [1, 2, 0]].ravel())),
+        shape=(len(points), len(points)),
+    )
+    components, labels = connected_components(edges, directed=False)
+    unbalanced = (edges != edges.T).nonzero()[0]
+    closed = np.ones(components, dtype=bool)
+    closed[labels[unbalanced]] = False
+    del edges
+
+    a, b, c = faces.T
+    cross = np.cross(points[b] - points[a], points[c] - points[a])
+    normals = np.zeros_like(points)
+    for axis in range(3):
+        for corner in faces.T:
+            normals[:, axis] += np.bincount(corner, weights=cross[:, axis], minlength=len(points))
+    del cross
+    reverse = _reversed_components(points, normals, labels, closed)
+    normals[reverse[labels]] *= -1
+    normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
+    return faces, points, normals
+
+
+def _sample_indices(points, max_points):
+    """Select a deterministic, low-memory subset of vertices."""
+    n = len(points)
+    if max_points is None or max_points <= 0 or n <= max_points:
+        return np.arange(n, dtype=np.int64)
+    # Random sampling avoids spatial bias from vertex arrays sorted by coordinate.
+    # A fixed seed makes runs reproducible without storing a permutation of all
+    # vertices or touching the full point cloud with extra temporary arrays.
+    rng = np.random.default_rng(0)
+    return rng.choice(n, size=max_points, replace=False)
+
+
+def _vote_peaks(points, normals, radius, min_votes, limit):
+    """Accumulate center votes only in occupied cells, without a dense 3-D grid."""
+    votes = points - radius * normals
+    width = 0.35 * radius
+    cells = np.floor((votes - votes.min(axis=0)) / width).astype(np.int64)
+    # Compare the occupied triples directly, even if a dense grid would exceed
+    # the range of a platform index (very small markers in a large scene).
+    keys = cells.view(np.dtype((np.void, 3 * cells.itemsize))).ravel()
+    _, group, counts = np.unique(keys, return_inverse=True, return_counts=True)
+
+    def sums(values):
+        return np.column_stack([np.bincount(group, weights=v) for v in values.T])
+
+    # A plane sends many parallel votes. A sphere's normals span multiple
+    # directions, so their vector sum is small relative to the number of votes.
+    strength = counts - np.linalg.norm(sums(normals), axis=1)
+    valid = np.flatnonzero((counts >= min_votes) & (strength >= 0.15 * counts))
+    if not len(valid):
+        return []
+    centers = sums(votes)[valid] / counts[valid, None]
+    order = np.argsort(-strength[valid])
+    # Suppress neighboring cells without chaining distant peaks together.
+    suppressed = np.zeros(len(valid), dtype=bool)
+    peaks = []
+    for i in order:
+        if suppressed[i]:
+            continue
+        peaks.append((centers[i], radius, strength[valid[i]]))
+        if len(peaks) >= limit:
+            break
+        delta = centers - centers[i]
+        suppressed |= np.einsum("ij,ij->i", delta, delta) < (0.7 * radius) ** 2
+    return peaks
+
+
+def _estimate_surface_candidates(
+    points, normals, sample_indices, tree, k, max_ball_size, min_ball_size,
+    batch_size=4096, min_votes=3, peak_limit=32,
+):
+    """Vote behind smoothed outward normals at the requested radius scales."""
+    sampled = points[sample_indices]
+    smoothed = np.empty_like(sampled)
+    k = min(k, len(points))
+    for start in range(0, len(sample_indices), batch_size):
+        batch = slice(start, start + batch_size)
+        _, nn = tree.query(sampled[batch], k=k, workers=4)
+        neighbors = normals[nn]
+        # Exclude the opposite wall of thin structures from the average.
+        reference = normals[sample_indices[batch]]
+        aligned = np.einsum("ijk,ik->ij", neighbors, reference) > 0
+        smoothed[batch] = np.einsum("ijk,ij->ik", neighbors, aligned)
+    lengths = np.linalg.norm(smoothed, axis=1)
+    valid = lengths > 1e-6
+    sampled = sampled[valid]
+    smoothed = smoothed[valid] / lengths[valid, None]
+
+    peaks = []
+    if len(sampled):
+        # Logarithmic bins keep the radius mismatch below about 15% at every scale.
+        steps = max(1, math.ceil(math.log(max_ball_size / min_ball_size, 1.3)))
+        edges = np.geomspace(min_ball_size, max_ball_size, steps + 1)
+        for radius in np.sqrt(edges[1:] * edges[:-1]):
+            peaks.extend(_vote_peaks(sampled, smoothed, radius, min_votes, peak_limit))
+    if not peaks:
+        return np.empty((0, 3)), np.empty(0), np.empty(0)
+    centers, radii, strengths = zip(*peaks)
+    return np.asarray(centers), np.asarray(radii), np.asarray(strengths)
+
+
+def _angular_coverage(directions):
+    """Smallest directional variance, near zero for a cap or a thin ring."""
+    spread = directions - directions.mean(axis=0)
+    return np.linalg.eigvalsh(spread.T @ spread / len(directions))[0]
+
+
+def _refine_exterior_sphere(points, normals, tree, center, radius, dist_tol_ratio):
+    """Fit the full-resolution shell with a robust geometric least-squares loss."""
+    ids = tree.query_ball_point(center, radius * 1.65)
+    if len(ids) < 8:
+        return None
+    local, local_normals = points[ids], normals[ids]
+    c, r = center.astype(np.float64), float(radius)
+    for iteration in range(35):
+        if iteration == 6:
+            # A center near the edge of the vote cell can initially miss part
+            # of the shell. Re-query around the current fit before converging.
+            ids = tree.query_ball_point(c, r * 1.5)
+            local, local_normals = points[ids], normals[ids]
+        delta = local - c
+        distances = np.linalg.norm(delta, axis=1)
+        directions = delta / np.maximum(distances[:, None], 1e-12)
+        agreement = np.einsum("ij,ij->i", local_normals, directions)
+        residual = distances - r
+        # Start wide enough to recover from a coarse vote, then downweight
+        # the attachment and stray surface points outside the reconstructed ball.
+        band = r * (0.32 if iteration < 2 else 0.16)
+        keep = (np.abs(residual) < band) & (agreement > 0.60)
+        if np.count_nonzero(keep) < 8:
+            return None
+        weights = (1 - (residual[keep] / band) ** 2) * agreement[keep]
+        design = np.column_stack((directions[keep], np.ones(len(weights))))
+        step, _, rank, _ = np.linalg.lstsq(
+            design * weights[:, None], residual[keep] * weights, rcond=None
+        )
+        if rank < 4:
+            return None
+        c += step[:3]
+        r += step[3]
+        if not 0.7 * radius <= r <= 1.3 * radius or np.linalg.norm(c - center) > radius * 0.5:
+            return None
+        if iteration == 5:
+            # Avoid spending the remaining iterations on flat patches or ridges.
+            if _angular_coverage(directions[keep]) < 0.08:
+                return None
+        if iteration >= 6 and np.linalg.norm(step) < 1e-5 * r:
+            break
+
+    delta = local - c
+    distances = np.linalg.norm(delta, axis=1)
+    directions = delta / np.maximum(distances[:, None], 1e-12)
+    agreement = np.einsum("ij,ij->i", local_normals, directions)
+    error = np.abs(distances - r) / r
+    covered = (error < 0.18) & (agreement > 0.65)
+    if np.count_nonzero(covered) < 8:
+        return None
+    # Centering the directions makes narrow caps and cylindrical bands fail
+    # even if they have many vertices close to a nominal sphere.
+    coverage = _angular_coverage(directions[covered])
+    rms = np.sqrt(np.mean(error[covered] ** 2))
+    support = np.count_nonzero(covered & (error <= dist_tol_ratio))
+    if np.mean(agreement[covered]) < 0.89:
+        return None
+    return c, r, support, coverage, rms
+
+
+def _visible_from_outside(points, faces, center, radius):
+    """Check the front and back depth through the fitted center in three views."""
+    for axis in range(3):
+        u, v = (axis + 1) % 3, (axis + 2) % 3
+        # Only triangles that straddle this scan line need an intersection test.
+        side = points[:, u] < center[u]
+        a, b, c = faces.T
+        crossing = (side[a] != side[b]) | (side[a] != side[c])
+        tri = points[faces[crossing]] - center
+        # Barycentric coordinates of the projected center, before normalization.
+        x, y = tri[:, :, u], tri[:, :, v]
+        weights = np.cross(x, y)
+        inside = (weights.min(axis=1) >= 0) | (weights.max(axis=1) <= 0)
+        area = weights.sum(axis=1)
+        hit = inside & (area != 0)
+        if not hit.any():
+            continue
+        depth = np.einsum("ij,ij->i", weights[hit], tri[hit, :, axis]) / area[hit]
+        if any(0.8 * radius <= d <= 1.2 * radius for d in (depth.max(), -depth.min())):
+            return True
+    return False
+
+
 def compute_sphere_centers_and_radii(pts, indices, k):
     n = len(pts)
     sphere_centers = np.zeros((n, 3), dtype=np.float32)
@@ -129,30 +393,26 @@ def fit_sphere_from_points(merge_pts):
     if n < 4:
         return None, None
 
-    x = pts[:, 0]
-    y = pts[:, 1]
-    z = pts[:, 2]
-
-    A = np.zeros((n, 4))
-    b = np.zeros(n)
-    for i in range(n):
-        xi, yi, zi = x[i], y[i], z[i]
-        A[i] = [2*xi, 2*yi, 2*zi, 1.0]
-        b[i] = xi**2 + yi**2 + zi**2
+    # Centering improves conditioning for STL files with large world offsets.
+    origin = pts.mean(axis=0)
+    q = pts - origin
+    A = np.empty((n, 4), dtype=np.float64)
+    A[:, :3] = 2.0 * q
+    A[:, 3] = 1.0
+    b = np.einsum("ij,ij->i", q, q)
 
     try:
-        U, s, Vt = np.linalg.svd(A, full_matrices=False)
-        inv_s = np.diag(1.0 / s)
-        coef = Vt.T @ inv_s @ U.T @ b
-    except:
+        coef, _, rank, _ = np.linalg.lstsq(A, b, rcond=None)
+    except np.linalg.LinAlgError:
         return None, None
-
-    xc, yc, zc, d = coef
-    r_sq = xc**2 + yc**2 + zc**2 + d
-    if r_sq < 1e-8:
+    if rank < 4:
+        return None, None
+    local_center = coef[:3]
+    r_sq = float(np.dot(local_center, local_center) + coef[3])
+    if not np.isfinite(r_sq) or r_sq <= 1e-12:
         return None, None
     r = np.sqrt(r_sq)
-    return np.array([xc, yc, zc]), r
+    return origin + local_center, r
 
 def get_shell_point_mask(pts, center, r, dist_tol_ratio):
     d = np.linalg.norm(pts - center, axis=1)
@@ -260,90 +520,107 @@ def locate_sphere_in_stl(
     dist_tol_ratio: float = 0.05, # Distance tolerance ratio
     merge_ball_tol_ratio: float = 0.2, # Sphere merging condition
     min_cluster_size: int = 15, # Minimum cluster size
-    max_ball_siz:float = 10.0, # Maximum sphere radius
-    max_ball_cnt:int = 8,
-) -> list[tuple[tuple[float, float, float] ,float, float]]:
+    max_ball_siz: float = 10.0, # Maximum sphere radius
+    max_ball_cnt: int = 8,
+    max_sample_points: int = 200_000,
+    min_ball_size: float = 1.0,
+    batch_size: int = 4096,
+) -> list[tuple[tuple[float, float, float], float, float]]:
+    """Return exterior markers as (center, fitted radius, score) in descending score order.
+
+    Both radius bounds use STL coordinates. The result count is an upper limit.
+    """
+    if k < 4:
+        raise ValueError("k must be at least 4")
+    if not 0 < dist_tol_ratio < 1:
+        raise ValueError("dist_tol_ratio must be between 0 and 1")
+    if not 0 < min_ball_size <= max_ball_siz < math.inf:
+        raise ValueError("ball radius limits must satisfy 0 < min_ball_size <= max_ball_siz")
+    if min_cluster_size < 1 or max_ball_cnt < 1 or batch_size < 1:
+        raise ValueError("cluster size, result count, and batch size must be positive")
+    if max_sample_points < 0:
+        raise ValueError("max_sample_points must be zero or greater")
+    if not np.isfinite(merge_ball_tol_ratio) or merge_ball_tol_ratio <= 0:
+        raise ValueError("merge_ball_tol_ratio must be finite and greater than 0")
+
     print(f"Loading model {stl_path} ...")
-    mesh, pts = load_stl_points(stl_path)
-    print(f"Number of vertices: {len(pts)}")
-
-    # Calculate using the safe function
-    print("Calculating the farthest point pair distance ...")
-    max_dist = compute_max_point_distance(pts)
-    print(f"Farthest point pair distance of point cloud: {max_dist:.4f}")
-
-    with LiveChrono(display_format="Building KDTree, elapsed time: %H:%M:%S"):
-        kdt = KDTree(pts)
-        _, indices = kdt.query(pts, k=k)
-
-    print("\nAnalyzing curvature radius point by point ...")
-    sphere_centers, radii = compute_sphere_centers_and_radii(pts, indices, k)
-
-    print("Building Union-Find structure ...")
-    uf = cluster_by_sphere_center(pts, sphere_centers, radii, indices, dist_tol_ratio)
-
-    print("Extracting equivalence classes ...")
-    clusters = extract_clusters(uf, min_cluster_size)
-
-    print("Constructing initial sphere set ...")
-    spheres = generate_initial_spheres(clusters, sphere_centers, radii, max_dist, max_ball_siz)
-
-    if not spheres:
+    faces, pts, normals = _load_mesh_data(stl_path)
+    if len(pts) < 4:
         return []
-    spheres_now = sorted(spheres, key=lambda x: -x[1])
+    print(f"Number of vertices: {len(pts)}")
+    sample_indices = _sample_indices(pts, max_sample_points)
+    print(f"Voting for sphere centers using {len(sample_indices)} vertices ...")
+    tree = KDTree(pts)
+    min_votes = max(3, round(min_cluster_size * len(sample_indices) / len(pts) / 4))
+    centers, radii, _ = _estimate_surface_candidates(
+        pts, normals, sample_indices, tree, k, max_ball_siz, min_ball_size,
+        batch_size=batch_size, min_votes=min_votes, peak_limit=max(32, max_ball_cnt * 4),
+    )
+    print(f"Candidate peaks: {len(centers)}")
+    refined = []
+    for center, radius in zip(centers, radii):
+        result = _refine_exterior_sphere(pts, normals, tree, center, radius, dist_tol_ratio)
+        if result is None:
+            continue
+        c, r, support, angular_coverage, fit_error = result
+        # Allow for float32 STL roundoff at an inclusive radius boundary.
+        if not min_ball_size * (1 - 1e-6) <= r <= max_ball_siz * (1 + 1e-6):
+            continue
+        r = min(max_ball_siz, max(min_ball_size, r))
+        if support < max(8, min_cluster_size):
+            continue
+        if angular_coverage < 0.16 or fit_error > 0.085:
+            continue
+        score = support / (4.0 * math.pi * r * r)
+        score *= min(1.0, angular_coverage / 0.20) / (1.0 + 5.0 * fit_error)
+        refined.append((c, r, score))
 
-    print(f"\nDetected {len(spheres_now)} initial spheres")
-    spheres_now = merge_overlapping_spheres(pts, spheres_now, dist_tol_ratio, merge_ball_tol_ratio)
-
-    round_cnt = 0
-    while True:
-        round_cnt += 1
-        print(f"Round {round_cnt} of sphere merging ...")
-        print("    Optimizing sphere size and position ...")
-        shpere_nxt = refine_spheres(pts, spheres_now, dist_tol_ratio)
-        print("    Merging overlapping spheres ...")
-        shpere_nxt = merge_overlapping_spheres(pts, shpere_nxt, dist_tol_ratio, merge_ball_tol_ratio)
-        print(f"Remaining spheres: {len(shpere_nxt)} ...")
-        if len(spheres_now) == len(shpere_nxt):
+    # Check visibility only for distinct, high-scoring fits.
+    refined.sort(key=lambda item: -item[2])
+    selected = []
+    for candidate in refined:
+        c, r, score = candidate
+        if any(np.linalg.norm(c - other_c) < merge_ball_tol_ratio * max(r, other_r)
+               for other_c, other_r, _ in selected):
+            continue
+        if not _visible_from_outside(pts, faces, c, r):
+            continue
+        selected.append(candidate)
+        if len(selected) >= max_ball_cnt:
             break
-        spheres_now = shpere_nxt
-
-    print("Sorting by point density ratio ...")
-    spheres_tmp = []
-    for _, (c, r) in enumerate(spheres_now):
-        pc_rate = count_shell_points(pts, c, r, dist_tol_ratio) / (4 * math.pi * r * r)
-        spheres_tmp.append((c, r, pc_rate))
-    spheres_tmp.sort(key=lambda x: -x[-1]) # Sort by point density ratio in descending order
-    spheres_tmp = spheres_tmp[:min(max_ball_cnt, len(spheres_tmp))]
-    spheres = spheres_tmp
-    print(f"Final number of spheres: {len(spheres)}")
-
-    return [((float(c[0]), float(c[1]), float(c[2])), float(r), float(pc_rate)) for c, r, pc_rate in spheres]
+    print(f"Final number of spheres: {len(selected)}")
+    return [
+        ((float(c[0]), float(c[1]), float(c[2])), float(r), float(score))
+        for c, r, score in selected
+    ]
 
 # -------------------
 # VTK Visualization and Segmentation
 # -------------------
+def _require_vtk():
+    try:
+        import vtk
+    except ImportError as exc:
+        raise ImportError(
+            "VTK is required for visualization. Install the 'vtk' package to use --visualize."
+        ) from exc
+    return vtk
+
+
 def color_points_by_shell(polydata, spheres, dist_tol_ratio):
-    points = polydata.GetPoints()
-    num_pts = points.GetNumberOfPoints()
-    is_shell = np.zeros(num_pts, dtype=bool)
-    for i in range(num_pts):
-        p = np.array(points.GetPoint(i))
-        for (c, r, _) in spheres:
-            d = np.linalg.norm(p - c)
-            if (1 - dist_tol_ratio)*r <= d <= (1 + dist_tol_ratio)*r:
-                is_shell[i] = True
-                break
-    colors = vtk.vtkUnsignedCharArray()
-    colors.SetNumberOfComponents(3)
-    colors.SetName("Colors")
-    YELLOW = [255,255,0]
-    WHITE = [255,255,255]
-    for flag in is_shell:
-        colors.InsertNextTypedTuple(YELLOW if flag else WHITE)
-    polydata.GetPointData().SetScalars(colors)
+    from vtk.util.numpy_support import numpy_to_vtk, vtk_to_numpy
+
+    points = vtk_to_numpy(polydata.GetPoints().GetData())
+    colors = np.full((len(points), 3), 255, dtype=np.uint8)
+    for center, radius, _ in spheres:
+        colors[get_shell_point_mask(points, center, radius, dist_tol_ratio), 2] = 0
+    scalars = numpy_to_vtk(colors, deep=True)
+    scalars.SetName("Colors")
+    polydata.GetPointData().SetScalars(scalars)
+
 
 def create_sphere_actor(c, r, alpha:float):
+    vtk = _require_vtk()
     src = vtk.vtkSphereSource()
     src.SetCenter(*c)
     src.SetRadius(r)
@@ -358,6 +635,7 @@ def create_sphere_actor(c, r, alpha:float):
     return a
 
 def vtk_visualization(stl_path: str, spheres: list, dist_tol_ratio: float = 0.1):
+    vtk = _require_vtk()
     if not os.path.isfile(stl_path):
         raise FileNotFoundError(stl_path)
     print("\nStarting VTK 3D visualization...")
@@ -374,11 +652,11 @@ def vtk_visualization(stl_path: str, spheres: list, dist_tol_ratio: float = 0.1)
     reader.Update()
     polydata = reader.GetOutput()
     
-    print("Spherical shell point count statistics:")
+    print("Fitted exterior spheres:")
     pc_rate_max = 0
     for i, (c, r, pc_rate) in enumerate(spheres):
         pc_rate_max = max(pc_rate_max, pc_rate)
-        print(f"Sphere {i+1:2d} | Radius {r:6.3f} | Point density ratio {pc_rate:6.2f} |")
+        print(f"Sphere {i+1:2d} | Center {np.round(c, 3)} | Radius {r:6.3f} | Score {pc_rate:6.2f} |")
 
     color_points_by_shell(polydata, spheres, dist_tol_ratio)
 
@@ -395,6 +673,20 @@ def vtk_visualization(stl_path: str, spheres: list, dist_tol_ratio: float = 0.1)
     for c, r, pc_rate in spheres:
         ren.AddActor(create_sphere_actor(c, r, pc_rate / pc_rate_max * 0.8))
 
+    # Start face-on to the markers when they lie approximately in one plane.
+    if len(spheres) >= 3:
+        centers = np.array([c for c, _, _ in spheres])
+        target = centers.mean(axis=0)
+        _, spread, axes = np.linalg.svd(centers - target, full_matrices=False)
+        if spread[1] > 1e-6 and spread[2] < 0.4 * spread[1]:
+            view = axes[-1]
+            if np.dot(view, target - polydata.GetCenter()) < 0:
+                view = -view
+            camera = ren.GetActiveCamera()
+            camera.SetFocalPoint(*target)
+            camera.SetPosition(*(target + view))
+            camera.SetViewUp((0, 0, 1) if abs(view[2]) < 0.9 else (0, 1, 0))
+    ren.ResetCamera()
     ren.SetBackground(0.1,0.1,0.1)
     renWin.Render()
     iren.Start()
