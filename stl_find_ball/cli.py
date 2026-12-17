@@ -79,7 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
         "-o",
         "--output",
         type=Path,
-        help="JSON output path (default: input filename with a .json extension)",
+        help="JSON output path (default: input filename with a .blist extension)",
     )
     parser.add_argument(
         "--k",
@@ -167,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.min_ball_size > args.max_ball_size:
         parser.error("--min-ball-size must not be greater than --max-ball-size")
 
-    output_path: Path = args.output or stl_path.with_suffix(".json")
+    output_path: Path = args.output or stl_path.with_suffix(".blist")
     if output_path.resolve() == stl_path.resolve():
         parser.error("the JSON output path must not overwrite the input STL file")
     if not output_path.parent.is_dir():

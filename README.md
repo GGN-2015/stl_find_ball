@@ -40,9 +40,9 @@ After installing the package, run the detector on one STL file:
 stl-find-ball ./test_data/Bone-1.new.stl
 ```
 
-By default, the results are written to a JSON file beside the input, using the
-same filename with a `.json` extension. Each result contains a sphere center
-and radius. Choose a different output path with `-o` or `--output`.
+By default, the detector writes `Bone-1.new.blist` beside `Bone-1.new.stl`.
+The `.blist` file contains JSON with the center and radius of each sphere.
+Use `-o` or `--output` to choose a different path or extension.
 
 ```bash
 uv sync --extra visualization
