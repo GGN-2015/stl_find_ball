@@ -602,7 +602,8 @@ def _require_vtk():
         import vtk
     except ImportError as exc:
         raise ImportError(
-            "VTK is required for visualization. Install the 'vtk' package to use --visualize."
+            "VTK is required for visualization. Run 'uv sync --extra visualization' "
+            "or install 'stl-find-ball[visualization]'."
         ) from exc
     return vtk
 
@@ -635,6 +636,7 @@ def create_sphere_actor(c, r, alpha:float):
     return a
 
 def vtk_visualization(stl_path: str, spheres: list, dist_tol_ratio: float = 0.1):
+    """Display saved (center, radius) pairs or scored detector results on an STL."""
     vtk = _require_vtk()
     if not os.path.isfile(stl_path):
         raise FileNotFoundError(stl_path)
@@ -651,31 +653,35 @@ def vtk_visualization(stl_path: str, spheres: list, dist_tol_ratio: float = 0.1)
     reader.SetFileName(stl_path)
     reader.Update()
     polydata = reader.GetOutput()
-    
-    print("Fitted exterior spheres:")
-    pc_rate_max = 0
-    for i, (c, r, pc_rate) in enumerate(spheres):
-        pc_rate_max = max(pc_rate_max, pc_rate)
-        print(f"Sphere {i+1:2d} | Center {np.round(c, 3)} | Radius {r:6.3f} | Score {pc_rate:6.2f} |")
-
-    color_points_by_shell(polydata, spheres, dist_tol_ratio)
+    if not polydata.GetNumberOfPolys():
+        raise ValueError(f"No triangles found in STL file: {stl_path}")
 
     mapper = vtk.vtkPolyDataMapper()
     mapper.SetInputData(polydata)
-    mapper.ScalarVisibilityOn()
-    mapper.SetScalarModeToUsePointData()
+    if spheres and len(spheres[0]) == 3:
+        color_points_by_shell(polydata, spheres, dist_tol_ratio)
+        mapper.ScalarVisibilityOn()
+        mapper.SetScalarModeToUsePointData()
+        print("Fitted exterior spheres:")
+        max_score = max(score for _, _, score in spheres)
+        for i, (c, r, score) in enumerate(spheres, start=1):
+            print(f"Sphere {i:2d} | Center {np.round(c, 3)} | Radius {r:6.3f} | Score {score:6.2f} |")
+            ren.AddActor(create_sphere_actor(c, r, score / max_score * 0.8))
+    else:
+        # Keep the original mesh uncolored for visual comparison with saved spheres.
+        mapper.ScalarVisibilityOff()
+        print(f"Showing {len(spheres)} sphere(s).")
+        for c, r in spheres:
+            ren.AddActor(create_sphere_actor(c, r, 0.65))
 
     actor = vtk.vtkActor()
     actor.SetMapper(mapper)
     actor.GetProperty().SetOpacity(0.5)
     ren.AddActor(actor)
 
-    for c, r, pc_rate in spheres:
-        ren.AddActor(create_sphere_actor(c, r, pc_rate / pc_rate_max * 0.8))
-
     # Start face-on to the markers when they lie approximately in one plane.
     if len(spheres) >= 3:
-        centers = np.array([c for c, _, _ in spheres])
+        centers = np.array([sphere[0] for sphere in spheres], dtype=float)
         target = centers.mean(axis=0)
         _, spread, axes = np.linalg.svd(centers - target, full_matrices=False)
         if spread[1] > 1e-6 and spread[2] < 0.4 * spread[1]:

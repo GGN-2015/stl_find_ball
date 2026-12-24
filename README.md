@@ -49,6 +49,21 @@ uv sync --extra visualization
 uv run stl-find-ball ./test_data/Bone-1.new.stl --output ./balls.json --visualize
 ```
 
+### Check saved sphere positions
+
+Open an STL model and an existing `.blist` together in the interactive VTK viewer.
+Install the visualization extra once with `uv sync --extra visualization`, then run
+
+```bash
+uv run stl-find-ball check "path/to/model.stl" "path/to/markers.blist"
+```
+
+The viewer draws every sphere in red over the translucent mesh. Rotate and zoom
+to inspect alignment. The JSON file must contain `[[x, y, z], radius]` entries,
+for example `[[[12, -5, 3], 2.5], [[25, 0, 4], 3]]`. Use the same coordinates
+and units as the STL. `check` uses the saved values directly, skips detection,
+and leaves both files unchanged.
+
 ### Exterior markers in CBCT reconstructions
 
 For markers about 10 mm in diameter on a mesh in millimeters, use a **radius**

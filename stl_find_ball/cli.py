@@ -1,4 +1,4 @@
-"""Command-line interface for locating spherical structures in an STL model."""
+"""Detect spheres in an STL model or inspect a saved sphere list."""
 
 from __future__ import annotations
 
@@ -68,6 +68,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="stl-find-ball",
         description="Find spherical structures in an STL model and save them as JSON.",
+        epilog="To inspect saved spheres in VTK, run %(prog)s check STL_PATH BLIST_PATH.",
     )
     parser.add_argument(
         "--version",
@@ -157,7 +158,55 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _read_blist(path: Path) -> list[tuple[tuple[float, float, float], float]]:
+    with path.open(encoding="utf-8-sig") as stream:
+        data = json.load(stream)
+    if not isinstance(data, list):
+        raise ValueError("expected a JSON array of spheres")
+
+    spheres = []
+    for index, item in enumerate(data, start=1):
+        match item:
+            case [[x, y, z], radius] if all(
+                type(n) in (int, float) and math.isfinite(n) for n in (x, y, z, radius)
+            ) and radius > 0:
+                spheres.append(((x, y, z), radius))
+            case _:
+                raise ValueError(
+                    f"sphere {index} must be [[x, y, z], radius] with finite numbers "
+                    "and a positive radius"
+                )
+    return spheres
+
+
+def _check(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="stl-find-ball check",
+        description="Overlay saved spheres on an STL model in VTK without running detection.",
+    )
+    parser.add_argument("stl_path", type=Path, help="path to the input STL file")
+    parser.add_argument("blist_path", type=Path, help="path to the saved JSON sphere list")
+    args = parser.parse_args(argv)
+    if not args.stl_path.is_file():
+        parser.error(f"input STL file does not exist: {args.stl_path}")
+    try:
+        spheres = _read_blist(args.blist_path)
+    except (OSError, ValueError, OverflowError) as exc:
+        parser.error(f"could not read sphere list {args.blist_path}: {exc}")
+
+    try:
+        vtk_visualization(str(args.stl_path), spheres)
+    except (ImportError, OSError, ValueError) as exc:
+        parser.exit(1, f"{parser.prog}: {exc}\n")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv and argv[0] == "check":
+        return _check(argv[1:])
+
     parser = build_parser()
     args = parser.parse_args(argv)
 
