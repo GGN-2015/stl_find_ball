@@ -7,6 +7,12 @@ find ball structure in a certain .stl model.
 pip install stl_find_ball
 ```
 
+For the VTK viewer used by `check` and `--visualize`, install the visualization extra.
+
+```bash
+pip install "stl-find-ball[visualization]"
+```
+
 ## Usage
 
 ```python
@@ -52,9 +58,11 @@ uv run stl-find-ball ./test_data/Bone-1.new.stl --output ./balls.json --visualiz
 ### Check saved sphere positions
 
 Open an STL model and an existing `.blist` together in the interactive VTK viewer.
-Install the visualization extra once with `uv sync --extra visualization`, then run
+After installing the visualization extra, run `stl-find-ball check "model.stl" "markers.blist"`.
+From a project checkout, use the following commands.
 
 ```bash
+uv sync --extra visualization
 uv run stl-find-ball check "path/to/model.stl" "path/to/markers.blist"
 ```
 

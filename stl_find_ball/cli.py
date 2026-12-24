@@ -17,7 +17,7 @@ try:
     _VERSION = version("stl-find-ball")
 except PackageNotFoundError:
     # This fallback keeps ``python -m stl_find_ball.cli`` useful from a checkout.
-    _VERSION = "0.1.4"
+    _VERSION = "0.1.5"
 
 
 def _positive_int(value: str) -> int:
